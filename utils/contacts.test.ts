@@ -1,7 +1,19 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 
 import * as jxaBridge from "../core/jxa-bridge.js";
-import { userLabelForCNLabel } from "./contacts.js";
+import { resolveMultiValuesForContainer, userLabelForCNLabel } from "./contacts.js";
+
+const CONTACT = { id: "x", firstName: "Alice", phones: [], emails: [], urls: [], addresses: [] };
+
+// createContact runs: authorization check, default-container lookup, the
+// CN save script, and a CN read-back of the new identifier.
+function mockCreateSequence(spy: ReturnType<typeof spyOn>, containerType = 3) {
+  spy
+    .mockResolvedValueOnce({ status: 3 } as never)
+    .mockResolvedValueOnce({ found: true, type: containerType } as never)
+    .mockResolvedValueOnce({ status: "saved", id: "x" } as never)
+    .mockResolvedValueOnce(CONTACT as never);
+}
 
 describe("contacts", () => {
   afterEach(() => {
@@ -78,10 +90,8 @@ describe("contacts", () => {
   // This test guards against accidentally re-introducing the bad pattern.
   it("createContact emits NSMutableArray.addObject for CNLabeledValue, never arrayWithArray", async () => {
     const executeJXASpy = spyOn(jxaBridge, "executeJXA");
-    // Access check, then create call — both succeed with minimal mocks.
-    executeJXASpy
-      .mockResolvedValueOnce(true as never)
-      .mockResolvedValueOnce({ success: true, contact: { id: "x", firstName: "Alice", phones: [], emails: [], urls: [], addresses: [] } } as never);
+    // Authorization, default-container lookup, create, read-back.
+    mockCreateSequence(executeJXASpy);
 
     const wrapJXAFunctionSpy = spyOn(jxaBridge, "wrapJXAFunction");
     wrapJXAFunctionSpy.mockImplementation((script: string) => script);
@@ -99,7 +109,7 @@ describe("contacts", () => {
       addresses: [{ label: "work", city: "Hamburg", zip: "20901", country: "Deutschland" }],
     });
 
-    const script = String(executeJXASpy.mock.calls[1]?.[0] ?? "");
+    const script = String(executeJXASpy.mock.calls[2]?.[0] ?? "");
     // Bridge-fixed pattern must be present.
     expect(script).toContain("NSMutableArray.alloc.init");
     expect(script).toContain("addObject($.CNLabeledValue.labeledValueWithLabelValue");
@@ -114,9 +124,12 @@ describe("contacts", () => {
   // silently breaks the unifiedContactsMatchingPredicate fetch.
   it("updateContact builds the keys array via NSMutableArray.addObject, not arrayWithArray", async () => {
     const executeJXASpy = spyOn(jxaBridge, "executeJXA");
+    // Authorization, container lookup (iCloud/CardDAV), CN update, read-back.
     executeJXASpy
-      .mockResolvedValueOnce(true as never)
-      .mockResolvedValueOnce({ success: true, contact: { id: "x", firstName: "Alice", phones: [], emails: [], urls: [], addresses: [] } } as never);
+      .mockResolvedValueOnce({ status: 3 } as never)
+      .mockResolvedValueOnce({ found: true, type: 3 } as never)
+      .mockResolvedValueOnce({ status: "saved" } as never)
+      .mockResolvedValueOnce(CONTACT as never);
 
     const wrapJXAFunctionSpy = spyOn(jxaBridge, "wrapJXAFunction");
     wrapJXAFunctionSpy.mockImplementation((script: string) => script);
@@ -127,7 +140,7 @@ describe("contacts", () => {
       firstName: "Updated",
     });
 
-    const script = String(executeJXASpy.mock.calls[1]?.[0] ?? "");
+    const script = String(executeJXASpy.mock.calls[2]?.[0] ?? "");
     // Keys must be built incrementally with addObject.
     expect(script).toContain("keys.addObject($.CNContactGivenNameKey)");
     expect(script).toContain("keys.addObject($.CNContactPhoneNumbersKey)");
@@ -147,9 +160,7 @@ describe("contacts", () => {
   // empirical evidence (2026-05-08).
   it("createContact translates fax labels to the WorkFAX/HomeFAX/OtherFAX sentinels", async () => {
     const executeJXASpy = spyOn(jxaBridge, "executeJXA");
-    executeJXASpy
-      .mockResolvedValueOnce(true as never)
-      .mockResolvedValueOnce({ success: true, contact: { id: "x", firstName: "Faxer", phones: [], emails: [], urls: [], addresses: [] } } as never);
+    mockCreateSequence(executeJXASpy);
 
     const wrapJXAFunctionSpy = spyOn(jxaBridge, "wrapJXAFunction");
     wrapJXAFunctionSpy.mockImplementation((script: string) => script);
@@ -166,7 +177,7 @@ describe("contacts", () => {
       ],
     });
 
-    const script = String(executeJXASpy.mock.calls[1]?.[0] ?? "");
+    const script = String(executeJXASpy.mock.calls[2]?.[0] ?? "");
     expect(script).toContain("_$!<WorkFAX>!$_");
     expect(script).toContain("_$!<HomeFAX>!$_");
     expect(script).toContain("_$!<OtherFAX>!$_");
@@ -218,20 +229,19 @@ describe("contacts", () => {
   // Read-path: the JXA scripts that read phones/emails/urls/addresses must
   // embed the sentinel-lookup translator so the client never sees raw
   // "_$!<...>!$_" strings.
-  it("readContactById embeds the sentinel→user-label translator in the read script", async () => {
+  it("searchContacts embeds the sentinel→user-label translator in the read script", async () => {
     const executeJXASpy = spyOn(jxaBridge, "executeJXA");
     executeJXASpy
       .mockResolvedValueOnce(true as never)
-      .mockResolvedValueOnce({ success: true, contact: { id: "x", firstName: "Alice", phones: [], emails: [], urls: [], addresses: [] } } as never);
+      .mockResolvedValueOnce([] as never);
 
     const wrapJXAFunctionSpy = spyOn(jxaBridge, "wrapJXAFunction");
     wrapJXAFunctionSpy.mockImplementation((script: string) => script);
 
     const contacts = (await import("./contacts.js")).default;
-    // updateContact ends with a Scripting Bridge read-back that uses the same
-    // buildReadContactJXA helper. Easier handle than calling the private
-    // readContactById directly.
-    await contacts.updateContact({ id: "ABC123", firstName: "Updated" });
+    // searchContacts reads through the Scripting Bridge with the shared
+    // buildReadContactJXA helper.
+    await contacts.searchContacts({ name: "Alice" });
 
     const script = String(executeJXASpy.mock.calls[1]?.[0] ?? "");
     // The translator function must be in the read script and both fax
@@ -250,5 +260,132 @@ describe("contacts", () => {
     expect(script).toContain("_lblXlat(String(ems[em].label()))");
     expect(script).toContain("_lblXlat(String(us[ur].label()))");
     expect(script).toContain("_lblXlat(String(addrs[ad].label()))");
+  });
+  // Exchange containers: the server sync keeps only the last of several
+  // labeled emails and a single URL. Values are adapted before the write
+  // and the caller is told what the account cannot store.
+  it("resolveMultiValuesForContainer adapts emails and URLs for Exchange", () => {
+    const r = resolveMultiValuesForContainer("exchange", {
+      emails: [
+        { label: "work", value: "a@example.com" },
+        { label: "other", value: "b@example.org" },
+      ],
+      urls: [
+        { label: "work", value: "https://example.com" },
+        { label: "other", value: "https://example.org" },
+      ],
+      phones: [{ label: "mobile", value: "+15550001111" }],
+    });
+    expect(r.emails).toEqual([
+      { cnLabel: "", value: "a@example.com" },
+      { cnLabel: "", value: "b@example.org" },
+    ]);
+    expect(r.urls).toEqual([{ cnLabel: "_$!<HomePage>!$_", value: "https://example.com" }]);
+    expect(r.phones).toEqual([{ cnLabel: "_$!<Mobile>!$_", value: "+15550001111" }]);
+    expect(r.warnings).toHaveLength(2);
+    expect(r.warnings.join(" ")).toContain("https://example.org");
+  });
+
+  it("resolveMultiValuesForContainer keeps labels for non-Exchange containers", () => {
+    const r = resolveMultiValuesForContainer("cardDAV", {
+      emails: [{ label: "other", value: "b@example.org" }],
+      urls: [{ label: "home", value: "https://example.com" }, { label: "work", value: "https://example.org" }],
+    });
+    expect(r.emails).toEqual([{ cnLabel: "_$!<Other>!$_", value: "b@example.org" }]);
+    expect(r.urls).toHaveLength(2);
+    expect(r.warnings).toEqual([]);
+    expect(r.phones).toBeUndefined();
+  });
+
+  it("homepage URL label round-trips", () => {
+    expect(userLabelForCNLabel("_$!<HomePage>!$_")).toBe("homepage");
+  });
+
+  // Reading the NSError out-parameter after a refused save crashes
+  // osascript (SIGSEGV). No write script may dereference it.
+  it("write scripts never dereference the NSError out-parameter", async () => {
+    const executeJXASpy = spyOn(jxaBridge, "executeJXA");
+    mockCreateSequence(executeJXASpy);
+    executeJXASpy
+      .mockResolvedValueOnce({ status: 3 } as never)
+      .mockResolvedValueOnce({ found: true, type: 3 } as never)
+      .mockResolvedValueOnce({ status: "saved" } as never)
+      .mockResolvedValueOnce(CONTACT as never)
+      .mockResolvedValueOnce({ status: 3 } as never)
+      .mockResolvedValueOnce({ status: "deleted" } as never);
+    spyOn(jxaBridge, "wrapJXAFunction").mockImplementation((script: string) => script);
+
+    const contacts = (await import("./contacts.js")).default;
+    await contacts.createContact({ firstName: "Alice", emails: "alice@example.com" });
+    await contacts.updateContact({ id: "ABC123", jobTitle: "X" });
+    expect((await contacts.deleteContact("ABC123")).success).toBe(true);
+
+    for (const index of [2, 6, 9]) {
+      const script = String(executeJXASpy.mock.calls[index]?.[0] ?? "");
+      expect(script).toContain("executeSaveRequestError");
+      expect(script).not.toMatch(/error\[0\]/);
+    }
+  });
+
+  it("updateContact writes Exchange contacts through Contacts.app, not CNSaveRequest", async () => {
+    const executeJXASpy = spyOn(jxaBridge, "executeJXA");
+    executeJXASpy
+      .mockResolvedValueOnce({ status: 3 } as never)
+      .mockResolvedValueOnce({ found: true, type: 2 } as never)
+      .mockResolvedValueOnce({ status: "saved", warnings: [] } as never)
+      .mockResolvedValueOnce(CONTACT as never);
+    spyOn(jxaBridge, "wrapJXAFunction").mockImplementation((script: string) => script);
+
+    const contacts = (await import("./contacts.js")).default;
+    const result = await contacts.updateContact({
+      id: "ABC123",
+      emails: [{ label: "work", value: "a@example.com" }, { label: "other", value: "b@example.org" }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.warnings?.[0]).toContain("email labels");
+    const script = String(executeJXASpy.mock.calls[2]?.[0] ?? "");
+    expect(script).toContain('Application("Contacts")');
+    expect(script).not.toContain("CNSaveRequest");
+    // Replace semantics: existing emails deleted, both new ones appended unlabeled.
+    expect(script).toContain("p.emails()");
+    expect(script).toContain('p.emails.push(C.Email({ value: "a@example.com" }))');
+    expect(script).toContain('p.emails.push(C.Email({ value: "b@example.org" }))');
+  });
+
+  it("updateContact falls back to Contacts.app when the CN save is refused", async () => {
+    const executeJXASpy = spyOn(jxaBridge, "executeJXA");
+    executeJXASpy
+      .mockResolvedValueOnce({ status: 3 } as never)
+      .mockResolvedValueOnce({ found: true, type: 3 } as never)
+      .mockResolvedValueOnce({ status: "refused" } as never)
+      .mockResolvedValueOnce({ status: "saved", warnings: [] } as never)
+      .mockResolvedValueOnce(CONTACT as never);
+    spyOn(jxaBridge, "wrapJXAFunction").mockImplementation((script: string) => script);
+
+    const contacts = (await import("./contacts.js")).default;
+    const result = await contacts.updateContact({ id: "ABC123", jobTitle: "X" });
+
+    expect(result.success).toBe(true);
+    expect(result.warnings?.join(" ")).toContain("refused");
+    expect(String(executeJXASpy.mock.calls[3]?.[0] ?? "")).toContain('p.jobTitle = "X"');
+  });
+
+  it("createContact reports a possibly partial save on timeout", async () => {
+    const executeJXASpy = spyOn(jxaBridge, "executeJXA");
+    const timeout = new jxaBridge.JXAExecutionError("JXA execution timed out after 30000 ms", {
+      script: "", stdout: "", stderr: "", exitCode: null, signal: null, timedOut: true, timeoutMs: 30_000,
+    });
+    executeJXASpy
+      .mockResolvedValueOnce({ status: 3 } as never)
+      .mockResolvedValueOnce({ found: true, type: 2 } as never)
+      .mockRejectedValueOnce(timeout as never);
+    spyOn(jxaBridge, "wrapJXAFunction").mockImplementation((script: string) => script);
+
+    const contacts = (await import("./contacts.js")).default;
+    const result = await contacts.createContact({ firstName: "Alice" });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("search for it before retrying");
   });
 });

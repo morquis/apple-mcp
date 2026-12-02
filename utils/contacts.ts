@@ -1,6 +1,7 @@
 import {
   executeJXA,
   JXAConverters,
+  JXAExecutionError,
   wrapJXAFunction,
 } from "../core/jxa-bridge.js";
 
@@ -90,6 +91,12 @@ export type ContactResult = {
   success: boolean;
   contact?: ContactRecord;
   error?: string;
+  /**
+   * Non-fatal notes about values the target account cannot store as given
+   * (e.g. Exchange drops email labels and keeps a single URL). Present only
+   * when there is something to report.
+   */
+  warnings?: string[];
 };
 
 // ---------- Helpers ----------
@@ -104,9 +111,13 @@ async function checkContactsAccess(): Promise<boolean> {
 
     const hasAccess = await executeJXA<boolean>(script);
     return hasAccess === true;
-  } catch (_) {
+  } catch (error) {
+    // Do not collapse every failure into a permission hint: a Contacts.app
+    // that is still launching or busy fails here too, and the cause is the
+    // only way to tell the two apart.
+    const cause = error instanceof Error ? error.message : String(error);
     throw new Error(
-      "Cannot access Contacts app. Please grant access in System Preferences > Security & Privacy > Privacy > Contacts.",
+      `Cannot access Contacts app (${cause}). If this is a permission problem, grant access in System Settings > Privacy & Security > Contacts; otherwise retry once Contacts.app has finished launching.`,
     );
   }
 }
@@ -175,13 +186,16 @@ function buildReadContactJXA(personVarName: string): string {
 
 /**
  * Normalizes a field that can be a string shorthand or an array of {label, value}.
- * String becomes [{label: "work", value: str}].
+ * String becomes [{label: "", value: str}], which is written with the default
+ * "work" label.
  */
 function normalizeMultiValueField(
   input: string | ContactField[] | undefined,
 ): ContactField[] | undefined {
   if (input === undefined || input === null) return undefined;
-  if (typeof input === "string") return [{ label: "work", value: input }];
+  // An empty label resolves to the default "work" label on write; it is
+  // kept empty here so a plain string never counts as an explicit label.
+  if (typeof input === "string") return [{ label: "", value: input }];
   return input;
 }
 
@@ -337,6 +351,8 @@ const USER_LABEL_TO_SENTINEL: Record<string, string> = {
   mobile: "_$!<Mobile>!$_",
   main: "_$!<Main>!$_",
   iphone: "_$!<Mobile>!$_",
+  // URL label used by Exchange accounts (their single "home page" slot).
+  homepage: "_$!<HomePage>!$_",
   // Fax labels (CNLabelPhoneNumberWorkFax / HomeFax / OtherFax). Apple has no
   // unqualified "fax" sentinel — we alias bare "fax" to WorkFax because that
   // is by far the most common usage; clients that need home/other fax can
@@ -373,6 +389,7 @@ const SENTINEL_TO_USER_LABEL: Record<string, string> = {
   "_$!<Other>!$_": "other",
   "_$!<Mobile>!$_": "mobile",
   "_$!<Main>!$_": "main",
+  "_$!<HomePage>!$_": "homepage",
   "_$!<WorkFAX>!$_": "workFax",
   "_$!<HomeFAX>!$_": "homeFax",
   "_$!<OtherFAX>!$_": "otherFax",
@@ -411,10 +428,129 @@ function buildSentinelLookupJXA(): string {
   return `(function(_lbl) { var _m = {${entries}}; return (_lbl && _m[_lbl]) ? _m[_lbl] : _lbl; })`;
 }
 
-function buildCNLabeledValues(
-  items: ContactField[],
-  wrapValue: string,
-): string {
+// ---------- Container-aware value preparation ----------
+//
+// Contacts writes land in an account container. Exchange containers
+// (CNContainerTypeExchange) have a fixed schema that the server sync
+// enforces some seconds AFTER a successful local save:
+//   - email addresses are unlabeled slots; writing two labeled emails
+//     ("work" + "other") left only the last one after the sync,
+//     while two unlabeled emails both survived;
+//   - URLs collapse into a single "home page" slot; of two URLs only the
+//     last one survived.
+// We therefore adapt the values up front and report what the account
+// cannot store, instead of letting the sync drop data silently.
+
+export type ContainerKind = "local" | "exchange" | "cardDAV" | "unknown";
+
+/** Maps CNContainerType (0 unassigned, 1 local, 2 exchange, 3 cardDAV). */
+export function containerKindFromCNType(type: number | null | undefined): ContainerKind {
+  switch (type) {
+    case 1:
+      return "local";
+    case 2:
+      return "exchange";
+    case 3:
+      return "cardDAV";
+    default:
+      return "unknown";
+  }
+}
+
+/** A multi-value entry whose label is already an Apple label string ("" = no label). */
+export type ResolvedField = { cnLabel: string; value: string };
+
+export type ResolvedAddress = {
+  cnLabel: string;
+  street?: string;
+  city?: string;
+  zip?: string;
+  state?: string;
+  country?: string;
+};
+
+export type ResolvedMultiValues = {
+  phones?: ResolvedField[];
+  emails?: ResolvedField[];
+  urls?: ResolvedField[];
+  addresses?: ResolvedAddress[];
+  warnings: string[];
+};
+
+const EXCHANGE_URL_LABEL = "_$!<HomePage>!$_";
+const EXCHANGE_MAX_EMAILS = 3;
+
+/**
+ * Resolves user-facing labels to Apple labels and adapts the values to what
+ * the target container can store. Fields that are `undefined` stay
+ * `undefined` (= leave unchanged on update).
+ */
+export function resolveMultiValuesForContainer(
+  kind: ContainerKind,
+  input: {
+    phones?: ContactField[];
+    emails?: ContactField[];
+    urls?: ContactField[];
+    addresses?: CreateContactParams["addresses"];
+  },
+): ResolvedMultiValues {
+  const warnings: string[] = [];
+  const resolve = (items: ContactField[] | undefined): ResolvedField[] | undefined =>
+    items?.map((item) => ({ cnLabel: cnLabelForUserLabel(item.label ?? ""), value: item.value }));
+
+  const out: ResolvedMultiValues = {
+    phones: resolve(input.phones),
+    emails: resolve(input.emails),
+    urls: resolve(input.urls),
+    addresses: input.addresses?.map((a) => ({
+      cnLabel: cnLabelForUserLabel(a.label || "work"),
+      street: a.street,
+      city: a.city,
+      zip: a.zip,
+      state: a.state,
+      country: a.country,
+    })),
+    warnings,
+  };
+
+  if (kind !== "exchange") return out;
+
+  if (input.emails !== undefined) {
+    out.emails = input.emails.map((item) => ({ cnLabel: "", value: item.value }));
+    if (input.emails.some((item) => item.label)) {
+      warnings.push("Exchange accounts do not store email labels; the emails were saved without labels.");
+    }
+    if (input.emails.length > EXCHANGE_MAX_EMAILS) {
+      warnings.push(
+        `Exchange accounts hold at most ${EXCHANGE_MAX_EMAILS} email addresses; the server may drop the rest.`,
+      );
+    }
+  }
+
+  if (input.urls !== undefined && input.urls.length > 0) {
+    const [first, ...rest] = input.urls;
+    out.urls = [{ cnLabel: EXCHANGE_URL_LABEL, value: first.value }];
+    if (rest.length > 0) {
+      warnings.push(
+        `Exchange accounts store a single URL; saved "${first.value}", not saved: ${rest.map((u) => `"${u.value}"`).join(", ")}.`,
+      );
+    }
+  }
+
+  return out;
+}
+
+// ---------- CNContacts script builders ----------
+
+function cnLabelExpr(cnLabel: string): string {
+  // An empty label is written as the empty string, not nil. Measured on an
+  // Exchange container: two emails with nil labels collapsed to one after
+  // the server sync (like labeled ones), two emails with "" labels both
+  // survived. A plain JS `null` would be bridged to NSNull and rejected.
+  return `$("${escapeJXAString(cnLabel)}")`;
+}
+
+function buildCNLabeledValues(items: ResolvedField[], wrapValue: string): string {
   // wrapValue: JXA expression wrapping the value, e.g. "$.CNPhoneNumber.phoneNumberWithStringValue($(\"{v}\"))"
   // or just "$(\"{v}\")" for emails/urls
   //
@@ -427,22 +563,19 @@ function buildCNLabeledValues(
   // Build an NSMutableArray and use addObject() instead — the bridge
   // keeps the CNLabeledValue identity intact on that path.
   if (items.length === 0) return "$.NSArray.array";
-  const adds = items.map(item => {
-    const escapedLabel = escapeJXAString(cnLabelForUserLabel(item.label));
-    const escapedValue = escapeJXAString(item.value);
-    const valueExpr = wrapValue.replace("{v}", escapedValue);
-    return `_lv.addObject($.CNLabeledValue.labeledValueWithLabelValue($("${escapedLabel}"), ${valueExpr}));`;
+  const adds = items.map((item) => {
+    // split/join instead of String.replace: a replacement string would
+    // interpret "$&", "$'" etc. inside user values.
+    const valueExpr = wrapValue.split("{v}").join(escapeJXAString(item.value));
+    return `_lv.addObject($.CNLabeledValue.labeledValueWithLabelValue(${cnLabelExpr(item.cnLabel)}, ${valueExpr}));`;
   });
   return `(function() { var _lv = $.NSMutableArray.alloc.init; ${adds.join(" ")} return _lv; })()`;
 }
 
-function buildCNAddresses(
-  addresses: Array<{ label?: string; street?: string; city?: string; zip?: string; state?: string; country?: string }>,
-): string {
+function buildCNAddresses(addresses: ResolvedAddress[]): string {
   // Same constraint as buildCNLabeledValues — see comment there.
   if (addresses.length === 0) return "$.NSArray.array";
-  const adds = addresses.map(a => {
-    const label = escapeJXAString(cnLabelForUserLabel(a.label || "work"));
+  const adds = addresses.map((a) => {
     const lines: string[] = [];
     lines.push("var _a = $.CNMutablePostalAddress.alloc.init;");
     if (a.street) lines.push(`_a.street = $("${escapeJXAString(a.street)}");`);
@@ -450,211 +583,90 @@ function buildCNAddresses(
     if (a.zip) lines.push(`_a.postalCode = $("${escapeJXAString(a.zip)}");`);
     if (a.state) lines.push(`_a.state = $("${escapeJXAString(a.state)}");`);
     if (a.country) lines.push(`_a.country = $("${escapeJXAString(a.country)}");`);
-    return `(function() { ${lines.join(" ")} _lv.addObject($.CNLabeledValue.labeledValueWithLabelValue($("${label}"), _a)); })();`;
+    return `(function() { ${lines.join(" ")} _lv.addObject($.CNLabeledValue.labeledValueWithLabelValue(${cnLabelExpr(a.cnLabel)}, _a)); })();`;
   });
   return `(function() { var _lv = $.NSMutableArray.alloc.init; ${adds.join(" ")} return _lv; })()`;
 }
 
-// ---------- CRUD functions ----------
+function parseBirthday(value: string): { year: number; month: number; day: number } | null {
+  const parts = value.split("-");
+  if (parts.length < 2) return null;
+  const month = parseInt(parts[parts.length === 3 ? 1 : 0], 10);
+  const day = parseInt(parts[parts.length === 3 ? 2 : 1], 10);
+  const year = parts.length === 3 ? parseInt(parts[0], 10) : 0;
+  if (!Number.isFinite(month) || !Number.isFinite(day)) return null;
+  return { year: Number.isFinite(year) ? year : 0, month, day };
+}
+
+function buildCNBirthday(target: string, value: string): string {
+  const bd = parseBirthday(value);
+  if (!bd) return "";
+  return `
+    var bday = $.NSDateComponents.alloc.init;
+    ${bd.year > 0 ? `bday.year = ${bd.year};` : ""}
+    bday.month = ${bd.month};
+    bday.day = ${bd.day};
+    ${target}.birthday = bday;
+  `;
+}
+
+// NOTE on CNContactStore.executeSaveRequestError: when the save fails, the
+// NSError out-parameter must NOT be dereferenced from JXA. Observed on
+// macOS 27: reading the out-parameter (`error` index 0) after a refused save crashes osascript with
+// SIGSEGV (objc_retain on a released object), so the caller only ever saw
+// the CoreData log line from stderr. The scripts therefore report a refused
+// save as a status and never touch the error object.
+
+const CN_SAVE_REFUSED = "refused";
 
 /**
- * Reads back a contact by its Scripting Bridge ID using the Scripting Bridge.
- * Used after CNContact writes to return the persisted state.
+ * JXA snippet that reads a CNContact (fetched with CN_READ_KEYS) into a
+ * ContactRecord. CN returns the stored label exactly (nil → ""), unlike the
+ * Scripting Bridge, which substitutes a localized display name for
+ * unlabeled values.
  */
-async function readContactById(contactId: string): Promise<ContactRecord | null> {
-  const escapedId = escapeJXAString(contactId);
-  const script = wrapJXAFunction(`
-    var Contacts = Application("Contacts");
-    var matches = Contacts.people.whose({id: "${escapedId}"})();
-    if (matches.length === 0) return JSON.stringify(null);
-    var people = matches;
-    var i = 0;
-    return JSON.stringify(${buildReadContactJXA("people[i]")});
-  `);
-  return await executeJXA<ContactRecord | null>(script);
-}
-
-async function createContact(params: CreateContactParams): Promise<ContactResult> {
-  try {
-    if (!(await checkContactsAccess())) {
-      return { success: false, error: "Cannot access Contacts app" };
-    }
-
-    const phones = normalizeMultiValueField(params.phones) ?? [];
-    const emails = normalizeMultiValueField(params.emails) ?? [];
-    const urls = normalizeMultiValueField(params.urls) ?? [];
-    const addresses = params.addresses ?? [];
-
-    const escapedFirstName = escapeJXAString(params.firstName);
-    const escapedLastName = params.lastName ? escapeJXAString(params.lastName) : null;
-    const escapedOrg = params.organization ? escapeJXAString(params.organization) : null;
-    const escapedJobTitle = params.jobTitle ? escapeJXAString(params.jobTitle) : null;
-    const escapedDept = params.department ? escapeJXAString(params.department) : null;
-
-    const phonesExpr = buildCNLabeledValues(phones, '$.CNPhoneNumber.phoneNumberWithStringValue($("{v}"))');
-    const emailsExpr = buildCNLabeledValues(emails, '$("{v}")');
-    const urlsExpr = buildCNLabeledValues(urls, '$("{v}")');
-    const addrsExpr = buildCNAddresses(addresses);
-
-    let birthdayCode = "";
-    if (params.birthday) {
-      const parts = params.birthday.split("-");
-      if (parts.length >= 2) {
-        const month = parseInt(parts[parts.length === 3 ? 1 : 0], 10);
-        const day = parseInt(parts[parts.length === 3 ? 2 : 1], 10);
-        const year = parts.length === 3 ? parseInt(parts[0], 10) : 0;
-        birthdayCode = `
-          var bday = $.NSDateComponents.alloc.init;
-          ${year > 0 ? `bday.year = ${year};` : ""}
-          bday.month = ${month};
-          bday.day = ${day};
-          contact.birthday = bday;
-        `;
-      }
-    }
-
-    const script = wrapJXAFunction(`
-      ObjC.import("Contacts");
-
-      var store = $.CNContactStore.alloc.init;
-      var error = Ref();
-
-      var contact = $.CNMutableContact.alloc.init;
-      contact.givenName = $("${escapedFirstName}");
-      ${escapedLastName !== null ? `contact.familyName = $("${escapedLastName}");` : ""}
-      ${escapedOrg !== null ? `contact.organizationName = $("${escapedOrg}");` : ""}
-      ${escapedJobTitle !== null ? `contact.jobTitle = $("${escapedJobTitle}");` : ""}
-      ${escapedDept !== null ? `contact.departmentName = $("${escapedDept}");` : ""}
-      // CNContact.note intentionally NOT set — requires the Apple-restricted
-      // com.apple.developer.contacts.notes entitlement (granted only to
-      // signed/notarized .app bundles). Setting it from an MCP-hosted JXA
-      // script previously triggered SIGSEGV in osascript on save.
-
-      contact.phoneNumbers = ${phonesExpr};
-      contact.emailAddresses = ${emailsExpr};
-      contact.urlAddresses = ${urlsExpr};
-      contact.postalAddresses = ${addrsExpr};
-
-      ${birthdayCode}
-
-      var saveReq = $.CNSaveRequest.alloc.init;
-      saveReq.addContactToContainerWithIdentifier(contact, null);
-      var saved = store.executeSaveRequestError(saveReq, error);
-
-      if (!saved) {
-        var e = error[0];
-        var msg = e ? ObjC.unwrap(e.localizedDescription) : "unknown error";
-        return JSON.stringify({ success: false, error: msg });
-      }
-
-      // Read back via Scripting Bridge to get the canonical ID and persisted values
-      delay(0.3);
-      var Contacts = Application("Contacts");
-      var searchName = "${escapedLastName !== null ? escapedLastName : escapedFirstName}";
-      var matches = Contacts.people.whose({ ${escapedLastName !== null ? "lastName" : "firstName"}: { _equals: searchName } })();
-
-      // Find the one we just created (most recent)
-      var bestMatch = null;
-      for (var i = 0; i < matches.length; i++) {
-        var people = matches;
-        var candidate = ${buildReadContactJXA("people[i]")};
-        if (candidate.firstName === "${escapedFirstName}") {
-          bestMatch = candidate;
-          break;
+function buildReadCNContactJXA(contactVar: string): string {
+  return `(function() {
+    var c = ${contactVar};
+    var _lblXlat = ${buildSentinelLookupJXA()};
+    function _s(v) { var u = ObjC.unwrap(v); return (u === undefined || u === null) ? "" : String(u); }
+    var r = { id: _s(c.identifier), firstName: _s(c.givenName), phones: [], emails: [], urls: [], addresses: [] };
+    var ln = _s(c.familyName); if (ln) r.lastName = ln;
+    var org = _s(c.organizationName); if (org) r.organization = org;
+    var jt = _s(c.jobTitle); if (jt) r.jobTitle = jt;
+    var dep = _s(c.departmentName); if (dep) r.department = dep;
+    try {
+      var b = c.birthday;
+      if (b && !b.isNil()) {
+        var m = Number(b.month), d = Number(b.day), y = Number(b.year);
+        if (m > 0 && m < 13 && d > 0 && d < 32) {
+          var md = ("0" + m).slice(-2) + "-" + ("0" + d).slice(-2);
+          r.birthday = (y > 0 && y < 10000) ? (y + "-" + md) : md;
         }
       }
-
-      if (bestMatch) {
-        return JSON.stringify({ success: true, contact: bestMatch });
-      }
-
-      return JSON.stringify({ success: true, contact: { id: "", firstName: "${escapedFirstName}", phones: [], emails: [], urls: [], addresses: [] } });
-    `);
-
-    const result = await executeJXA<ContactResult>(script, { timeout: 15_000 });
-    return result ?? { success: false, error: "Failed to create contact: empty response" };
-  } catch (error) {
-    return {
-      success: false,
-      error: `Failed to create contact: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
+    } catch (e) {}
+    var i, lv;
+    for (i = 0; i < c.phoneNumbers.count; i++) { lv = c.phoneNumbers.objectAtIndex(i); r.phones.push({ label: _lblXlat(_s(lv.label)), value: _s(lv.value.stringValue) }); }
+    for (i = 0; i < c.emailAddresses.count; i++) { lv = c.emailAddresses.objectAtIndex(i); r.emails.push({ label: _lblXlat(_s(lv.label)), value: _s(lv.value) }); }
+    for (i = 0; i < c.urlAddresses.count; i++) { lv = c.urlAddresses.objectAtIndex(i); r.urls.push({ label: _lblXlat(_s(lv.label)), value: _s(lv.value) }); }
+    for (i = 0; i < c.postalAddresses.count; i++) {
+      lv = c.postalAddresses.objectAtIndex(i); var pa = lv.value; var a = { label: _lblXlat(_s(lv.label)) };
+      var v;
+      v = _s(pa.street); if (v) a.street = v;
+      v = _s(pa.city); if (v) a.city = v;
+      v = _s(pa.postalCode); if (v) a.zip = v;
+      v = _s(pa.state); if (v) a.state = v;
+      v = _s(pa.country); if (v) a.country = v;
+      r.addresses.push(a);
+    }
+    return r;
+  })()`;
 }
 
-async function updateContact(params: UpdateContactParams): Promise<ContactResult> {
-  try {
-    if (!(await checkContactsAccess())) {
-      return { success: false, error: "Cannot access Contacts app" };
-    }
-
-    const escapedId = escapeJXAString(params.id);
-
-    // Build CNContact property assignments
-    const setProps: string[] = [];
-    if (params.firstName !== undefined) setProps.push(`mc.givenName = $("${escapeJXAString(params.firstName)}");`);
-    if (params.lastName !== undefined) setProps.push(`mc.familyName = $("${escapeJXAString(params.lastName)}");`);
-    if (params.organization !== undefined) setProps.push(`mc.organizationName = $("${escapeJXAString(params.organization)}");`);
-    if (params.jobTitle !== undefined) setProps.push(`mc.jobTitle = $("${escapeJXAString(params.jobTitle)}");`);
-    if (params.department !== undefined) setProps.push(`mc.departmentName = $("${escapeJXAString(params.department)}");`);
-    // CNContact.note intentionally NOT writable — see createContact comment.
-
-    let birthdayCode = "";
-    if (params.birthday !== undefined) {
-      if (params.birthday === "" || params.birthday === null) {
-        birthdayCode = "mc.birthday = null;";
-      } else {
-        const parts = params.birthday.split("-");
-        if (parts.length >= 2) {
-          const month = parseInt(parts[parts.length === 3 ? 1 : 0], 10);
-          const day = parseInt(parts[parts.length === 3 ? 2 : 1], 10);
-          const year = parts.length === 3 ? parseInt(parts[0], 10) : 0;
-          birthdayCode = `
-            var bday = $.NSDateComponents.alloc.init;
-            ${year > 0 ? `bday.year = ${year};` : ""}
-            bday.month = ${month};
-            bday.day = ${day};
-            mc.birthday = bday;
-          `;
-        }
-      }
-    }
-
-    // Multi-value field replacements
-    const multiValueSets: string[] = [];
-    if (params.phones !== undefined) {
-      multiValueSets.push(`mc.phoneNumbers = ${buildCNLabeledValues(params.phones, '$.CNPhoneNumber.phoneNumberWithStringValue($("{v}"))') };`);
-    }
-    if (params.emails !== undefined) {
-      multiValueSets.push(`mc.emailAddresses = ${buildCNLabeledValues(params.emails, '$("{v}")')};`);
-    }
-    if (params.urls !== undefined) {
-      multiValueSets.push(`mc.urlAddresses = ${buildCNLabeledValues(params.urls, '$("{v}")')};`);
-    }
-    if (params.addresses !== undefined) {
-      multiValueSets.push(`mc.postalAddresses = ${buildCNAddresses(params.addresses)};`);
-    }
-
-    const script = wrapJXAFunction(`
-      ObjC.import("Contacts");
-
-      var store = $.CNContactStore.alloc.init;
-      var error = Ref();
-
-      // The CNContact .identifier returns the FULL string "UUID:ABPerson"
-      // (verified empirically: matching by name via
-      // CNContact.predicateForContactsMatchingName and reading
-      // contact.identifier yields e.g. "AAAF...:ABPerson"). Stripping
-      // ":ABPerson" produces a CN identifier that no record has, and the
-      // predicate fetch silently returns 0 matches. Pass the SB ID through
-      // unchanged.
-      var sbId = "${escapedId}";
-      var cnId = sbId;
-
-      // Build the keys array via NSMutableArray.addObject — see the comment
-      // on buildCNLabeledValues. JS-array literals fed into
+const CN_KEYS_JXA = `
+      // Keys built via NSMutableArray.addObject — JS-array literals fed into
       // $.NSArray.arrayWithArray([...]) are coerced to __NSDictionaryM,
-      // which silently breaks the predicate fetch (and can cause an empty
-      // result that masks the real failure).
+      // which silently breaks the predicate fetch.
       var keys = $.NSMutableArray.alloc.init;
       keys.addObject($.CNContactGivenNameKey);
       keys.addObject($.CNContactFamilyNameKey);
@@ -669,61 +681,326 @@ async function updateContact(params: UpdateContactParams): Promise<ContactResult
       keys.addObject($.CNContactPostalAddressesKey);
       keys.addObject($.CNContactBirthdayKey);
       keys.addObject($.CNContactIdentifierKey);
+`;
 
-      var predicate = $.CNContact.predicateForContactsWithIdentifiers($.NSArray.arrayWithObject($(cnId)));
-      var contacts = store.unifiedContactsMatchingPredicateKeysToFetchError(predicate, keys, error);
+// ---------- CRUD functions ----------
 
-      if (!contacts || contacts.count === 0) {
-        return JSON.stringify({ success: false, error: "Contact not found with ID: " + sbId });
-      }
+/**
+ * Checks Contacts authorization via the Contacts framework. Unlike
+ * checkContactsAccess this does not need Contacts.app to be running.
+ * CNAuthorizationStatus: 0 notDetermined, 1 restricted, 2 denied,
+ * 3 authorized, 4 limited.
+ */
+async function checkContactsAuthorization(): Promise<string | null> {
+  const script = wrapJXAFunction(`
+    ObjC.import("Contacts");
+    return JSON.stringify({ status: Number($.CNContactStore.authorizationStatusForEntityType($.CNEntityTypeContacts)) });
+  `);
+  const result = await executeJXA<{ status: number }>(script);
+  const status = result?.status;
+  if (status === 1 || status === 2) {
+    return "Contacts access is denied or restricted. Grant access in System Settings > Privacy & Security > Contacts.";
+  }
+  return null;
+}
 
-      var mc = contacts.objectAtIndex(0).mutableCopy;
+/**
+ * Looks up the container of an existing contact, or the default container
+ * when `contactId` is null.
+ */
+async function getContainerKind(contactId: string | null): Promise<{ found: boolean; kind: ContainerKind }> {
+  const lookup = contactId === null
+    ? `var cid = store.defaultContainerIdentifier;
+       var pred = $.CNContainer.predicateForContainersWithIdentifiers($.NSArray.arrayWithObject(cid));`
+    : `var pred = $.CNContainer.predicateForContainerOfContactWithIdentifier($("${escapeJXAString(contactId)}"));`;
+  const script = wrapJXAFunction(`
+    ObjC.import("Contacts");
+    var store = $.CNContactStore.alloc.init;
+    var error = Ref();
+    ${lookup}
+    var containers = store.containersMatchingPredicateError(pred, error);
+    if (!containers || containers.count === 0) return JSON.stringify({ found: false, type: null });
+    return JSON.stringify({ found: true, type: Number(containers.objectAtIndex(0).type) });
+  `);
+  const result = await executeJXA<{ found: boolean; type: number | null }>(script);
+  return { found: result?.found === true, kind: containerKindFromCNType(result?.type) };
+}
 
-      // Set scalar properties
-      ${setProps.join("\n      ")}
-      ${birthdayCode}
+/**
+ * Reads a contact by identifier through the Contacts framework. Used after
+ * writes to return the persisted state with exact labels.
+ */
+async function readContactById(contactId: string): Promise<ContactRecord | null> {
+  const script = wrapJXAFunction(`
+    ObjC.import("Contacts");
+    var store = $.CNContactStore.alloc.init;
+    var error = Ref();
+    ${CN_KEYS_JXA}
+    var predicate = $.CNContact.predicateForContactsWithIdentifiers($.NSArray.arrayWithObject($("${escapeJXAString(contactId)}")));
+    var contacts = store.unifiedContactsMatchingPredicateKeysToFetchError(predicate, keys, error);
+    if (!contacts || contacts.count === 0) return JSON.stringify(null);
+    return JSON.stringify(${buildReadCNContactJXA("contacts.objectAtIndex(0)")});
+  `);
+  return await executeJXA<ContactRecord | null>(script);
+}
 
-      // Set multi-value fields
-      ${multiValueSets.join("\n      ")}
+function describeWriteFailure(operation: "create" | "update", error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof JXAExecutionError && error.timedOut) {
+    return `${message}. The save may already have been executed — the contact can be partially ${operation === "create" ? "created" : "updated"}; search for it before retrying.`;
+  }
+  return message;
+}
+
+async function readBack(
+  id: string,
+  fallback: ContactRecord,
+  warnings: string[],
+): Promise<ContactRecord> {
+  try {
+    const contact = await readContactById(id);
+    if (contact) return contact;
+    warnings.push("The contact was saved but could not be read back.");
+  } catch (error) {
+    warnings.push(
+      `The contact was saved but reading it back failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return fallback;
+}
+
+function withWarnings(result: ContactResult, warnings: string[]): ContactResult {
+  return warnings.length > 0 ? { ...result, warnings } : result;
+}
+
+async function createContact(params: CreateContactParams): Promise<ContactResult> {
+  try {
+    const denied = await checkContactsAuthorization();
+    if (denied) return { success: false, error: denied };
+
+    const { kind } = await getContainerKind(null);
+    const resolved = resolveMultiValuesForContainer(kind, {
+      phones: normalizeMultiValueField(params.phones),
+      emails: normalizeMultiValueField(params.emails),
+      urls: normalizeMultiValueField(params.urls),
+      addresses: params.addresses,
+    });
+    const warnings = [...resolved.warnings];
+
+    const scalar: string[] = [`contact.givenName = $("${escapeJXAString(params.firstName)}");`];
+    if (params.lastName) scalar.push(`contact.familyName = $("${escapeJXAString(params.lastName)}");`);
+    if (params.organization) scalar.push(`contact.organizationName = $("${escapeJXAString(params.organization)}");`);
+    if (params.jobTitle) scalar.push(`contact.jobTitle = $("${escapeJXAString(params.jobTitle)}");`);
+    if (params.department) scalar.push(`contact.departmentName = $("${escapeJXAString(params.department)}");`);
+    // CNContact.note intentionally NOT set — requires the Apple-restricted
+    // com.apple.developer.contacts.notes entitlement (granted only to
+    // signed/notarized .app bundles). Setting it from an MCP-hosted JXA
+    // script previously triggered SIGSEGV in osascript on save.
+
+    const script = wrapJXAFunction(`
+      ObjC.import("Contacts");
+
+      var store = $.CNContactStore.alloc.init;
+      var error = Ref();
+
+      var contact = $.CNMutableContact.alloc.init;
+      ${scalar.join("\n      ")}
+
+      contact.phoneNumbers = ${buildCNLabeledValues(resolved.phones ?? [], '$.CNPhoneNumber.phoneNumberWithStringValue($("{v}"))')};
+      contact.emailAddresses = ${buildCNLabeledValues(resolved.emails ?? [], '$("{v}")')};
+      contact.urlAddresses = ${buildCNLabeledValues(resolved.urls ?? [], '$("{v}")')};
+      contact.postalAddresses = ${buildCNAddresses(resolved.addresses ?? [])};
+      ${params.birthday ? buildCNBirthday("contact", params.birthday) : ""}
 
       var saveReq = $.CNSaveRequest.alloc.init;
-      saveReq.updateContact(mc);
-      var saved = store.executeSaveRequestError(saveReq, error);
-
-      if (!saved) {
-        var e = error[0];
-        var msg = e ? ObjC.unwrap(e.localizedDescription) : "unknown error";
-        return JSON.stringify({ success: false, error: msg });
+      saveReq.addContactToContainerWithIdentifier(contact, null);
+      if (!store.executeSaveRequestError(saveReq, error)) {
+        // Do not read the NSError out-parameter — see CN_SAVE_REFUSED note.
+        return JSON.stringify({ status: "${CN_SAVE_REFUSED}" });
       }
-
-      // Read back via Scripting Bridge
-      delay(0.3);
-      var Contacts = Application("Contacts");
-      var matches = Contacts.people.whose({ id: "${escapedId}" })();
-      if (matches.length > 0) {
-        var people = matches;
-        var i = 0;
-        var contact = ${buildReadContactJXA("people[i]")};
-        return JSON.stringify({ success: true, contact: contact });
-      }
-      return JSON.stringify({ success: true, contact: { id: "${escapedId}", firstName: "", phones: [], emails: [], urls: [], addresses: [] } });
+      return JSON.stringify({ status: "saved", id: ObjC.unwrap(contact.identifier) });
     `);
 
-    const result = await executeJXA<ContactResult>(script, { timeout: 15_000 });
-    return result ?? { success: false, error: "Failed to update contact: empty response" };
+    const saved = await executeJXA<{ status: string; id?: string }>(script, { timeout: 30_000 });
+    if (saved?.status !== "saved" || !saved.id) {
+      return { success: false, error: "Failed to create contact: the Contacts framework refused the save request." };
+    }
+
+    const contact = await readBack(
+      saved.id,
+      { id: saved.id, firstName: params.firstName, phones: [], emails: [], urls: [], addresses: [] },
+      warnings,
+    );
+    return withWarnings({ success: true, contact }, warnings);
   } catch (error) {
-    return {
-      success: false,
-      error: `Failed to update contact: ${error instanceof Error ? error.message : String(error)}`,
-    };
+    return { success: false, error: `Failed to create contact: ${describeWriteFailure("create", error)}` };
+  }
+}
+
+/** Writes an update through the Contacts framework. */
+async function updateContactViaCN(params: UpdateContactParams, resolved: ResolvedMultiValues): Promise<"saved" | "refused" | "notFound"> {
+  const setProps: string[] = [];
+  if (params.firstName !== undefined) setProps.push(`mc.givenName = $("${escapeJXAString(params.firstName)}");`);
+  if (params.lastName !== undefined) setProps.push(`mc.familyName = $("${escapeJXAString(params.lastName)}");`);
+  if (params.organization !== undefined) setProps.push(`mc.organizationName = $("${escapeJXAString(params.organization)}");`);
+  if (params.jobTitle !== undefined) setProps.push(`mc.jobTitle = $("${escapeJXAString(params.jobTitle)}");`);
+  if (params.department !== undefined) setProps.push(`mc.departmentName = $("${escapeJXAString(params.department)}");`);
+  // CNContact.note intentionally NOT writable — see createContact comment.
+  if (params.birthday !== undefined) {
+    setProps.push(params.birthday ? buildCNBirthday("mc", params.birthday) : "mc.birthday = null;");
+  }
+  if (resolved.phones !== undefined) setProps.push(`mc.phoneNumbers = ${buildCNLabeledValues(resolved.phones, '$.CNPhoneNumber.phoneNumberWithStringValue($("{v}"))')};`);
+  if (resolved.emails !== undefined) setProps.push(`mc.emailAddresses = ${buildCNLabeledValues(resolved.emails, '$("{v}")')};`);
+  if (resolved.urls !== undefined) setProps.push(`mc.urlAddresses = ${buildCNLabeledValues(resolved.urls, '$("{v}")')};`);
+  if (resolved.addresses !== undefined) setProps.push(`mc.postalAddresses = ${buildCNAddresses(resolved.addresses)};`);
+
+  const script = wrapJXAFunction(`
+    ObjC.import("Contacts");
+
+    var store = $.CNContactStore.alloc.init;
+    var error = Ref();
+
+    // The CNContact .identifier is the FULL "UUID:ABPerson" string — the
+    // same string the Scripting Bridge reports as id. Do not strip the
+    // suffix; the predicate fetch silently returns 0 matches if you do.
+    ${CN_KEYS_JXA}
+
+    var predicate = $.CNContact.predicateForContactsWithIdentifiers($.NSArray.arrayWithObject($("${escapeJXAString(params.id)}")));
+    var contacts = store.unifiedContactsMatchingPredicateKeysToFetchError(predicate, keys, error);
+    if (!contacts || contacts.count === 0) return JSON.stringify({ status: "notFound" });
+
+    var mc = contacts.objectAtIndex(0).mutableCopy;
+    ${setProps.join("\n    ")}
+
+    var saveReq = $.CNSaveRequest.alloc.init;
+    saveReq.updateContact(mc);
+    if (!store.executeSaveRequestError(saveReq, error)) {
+      // Do not read the NSError out-parameter — see CN_SAVE_REFUSED note.
+      return JSON.stringify({ status: "${CN_SAVE_REFUSED}" });
+    }
+    return JSON.stringify({ status: "saved" });
+  `);
+
+  const result = await executeJXA<{ status: "saved" | "refused" | "notFound" }>(script, { timeout: 30_000 });
+  return result?.status ?? "refused";
+}
+
+/**
+ * Writes an update through Contacts.app (Scripting Bridge). Used for
+ * Exchange contacts: on macOS 27 the Contacts framework refuses updates to
+ * synced Exchange contacts from osascript (CoreData faulting error 134092,
+ * save returns NO), while Contacts.app applies the same changes and maps
+ * them onto the Exchange schema itself. Multi-value fields are replaced:
+ * existing entries are deleted, then the new ones appended.
+ */
+async function updateContactViaScriptingBridge(params: UpdateContactParams, resolved: ResolvedMultiValues, warnings: string[]): Promise<"saved" | "notFound"> {
+  const lines: string[] = [];
+  const setScalar = (prop: string, value: string | undefined) => {
+    if (value !== undefined) lines.push(`p.${prop} = "${escapeJXAString(value)}";`);
+  };
+  setScalar("firstName", params.firstName);
+  setScalar("lastName", params.lastName);
+  setScalar("organization", params.organization);
+  setScalar("jobTitle", params.jobTitle);
+  setScalar("department", params.department);
+
+  if (params.birthday !== undefined) {
+    const bd = params.birthday ? parseBirthday(params.birthday) : null;
+    if (!params.birthday) {
+      lines.push("try { p.birthDate = null; } catch (e) { _warn.push('Clearing the birthday is not supported for this account.'); }");
+    } else if (bd && bd.year > 0) {
+      lines.push(`p.birthDate = new Date(${bd.year}, ${bd.month - 1}, ${bd.day}, 12, 0, 0);`);
+    } else {
+      warnings.push("A birthday without year cannot be written for this account; the birthday was left unchanged.");
+    }
+  }
+
+  const replaceList = (collection: string, ctor: string, entries: string[]) => {
+    lines.push(`(function() { var cur = p.${collection}(); for (var k = cur.length - 1; k >= 0; k--) cur[k].delete(); })();`);
+    for (const entry of entries) lines.push(`p.${collection}.push(C.${ctor}(${entry}));`);
+  };
+  const labelProp = (cnLabel: string) => (cnLabel ? `label: "${escapeJXAString(cnLabel)}", ` : "");
+  const fieldEntries = (items: ResolvedField[]) =>
+    items.map((item) => `{ ${labelProp(item.cnLabel)}value: "${escapeJXAString(item.value)}" }`);
+
+  if (resolved.phones !== undefined) replaceList("phones", "Phone", fieldEntries(resolved.phones));
+  if (resolved.emails !== undefined) replaceList("emails", "Email", fieldEntries(resolved.emails));
+  if (resolved.urls !== undefined) replaceList("urls", "Url", fieldEntries(resolved.urls));
+  if (resolved.addresses !== undefined) {
+    replaceList("addresses", "Address", resolved.addresses.map((a) => {
+      const props = [labelProp(a.cnLabel).replace(/, $/, "")];
+      if (a.street) props.push(`street: "${escapeJXAString(a.street)}"`);
+      if (a.city) props.push(`city: "${escapeJXAString(a.city)}"`);
+      if (a.zip) props.push(`zip: "${escapeJXAString(a.zip)}"`);
+      if (a.state) props.push(`state: "${escapeJXAString(a.state)}"`);
+      if (a.country) props.push(`country: "${escapeJXAString(a.country)}"`);
+      return `{ ${props.filter(Boolean).join(", ")} }`;
+    }));
+  }
+
+  const script = wrapJXAFunction(`
+    var C = Application("Contacts");
+    var _warn = [];
+    var matches = C.people.whose({ id: "${escapeJXAString(params.id)}" })();
+    if (matches.length === 0) return JSON.stringify({ status: "notFound" });
+    var p = matches[0];
+    ${lines.join("\n    ")}
+    C.save();
+    return JSON.stringify({ status: "saved", warnings: _warn });
+  `);
+
+  const result = await executeJXA<{ status: "saved" | "notFound"; warnings?: string[] }>(script, { timeout: 30_000 });
+  if (result?.warnings) warnings.push(...result.warnings);
+  return result?.status === "saved" ? "saved" : "notFound";
+}
+
+async function updateContact(params: UpdateContactParams): Promise<ContactResult> {
+  try {
+    const denied = await checkContactsAuthorization();
+    if (denied) return { success: false, error: denied };
+
+    const { found, kind } = await getContainerKind(params.id);
+    if (!found) return { success: false, error: `Contact not found with ID: ${params.id}` };
+
+    const resolved = resolveMultiValuesForContainer(kind, {
+      phones: params.phones,
+      emails: params.emails,
+      urls: params.urls,
+      addresses: params.addresses,
+    });
+    const warnings = [...resolved.warnings];
+
+    let status: "saved" | "refused" | "notFound";
+    if (kind === "exchange") {
+      status = await updateContactViaScriptingBridge(params, resolved, warnings);
+    } else {
+      status = await updateContactViaCN(params, resolved);
+      if (status === "refused") {
+        // Same failure mode as Exchange, seen on other account types too:
+        // let Contacts.app apply the change. Replacing all given fields is
+        // idempotent, so a partially applied CN save is overwritten.
+        warnings.push("The Contacts framework refused the update; it was applied through Contacts.app instead.");
+        status = await updateContactViaScriptingBridge(params, resolved, warnings);
+      }
+    }
+
+    if (status === "notFound") return { success: false, error: `Contact not found with ID: ${params.id}` };
+
+    const contact = await readBack(
+      params.id,
+      { id: params.id, firstName: params.firstName ?? "", phones: [], emails: [], urls: [], addresses: [] },
+      warnings,
+    );
+    return withWarnings({ success: true, contact }, warnings);
+  } catch (error) {
+    return { success: false, error: `Failed to update contact: ${describeWriteFailure("update", error)}` };
   }
 }
 
 async function deleteContact(id: string): Promise<{ success: boolean; error?: string }> {
   try {
-    if (!(await checkContactsAccess())) {
-      return { success: false, error: "Cannot access Contacts app" };
-    }
+    const denied = await checkContactsAuthorization();
+    if (denied) return { success: false, error: denied };
 
     const escapedId = escapeJXAString(id);
 
@@ -734,35 +1011,26 @@ async function deleteContact(id: string): Promise<{ success: boolean; error?: st
       var error = Ref();
 
       // The CNContact .identifier IS the full "UUID:ABPerson" string —
-      // see updateContact for empirical verification. Do NOT strip the
-      // suffix; the predicate fetch returns 0 matches if you do.
-      var sbId = "${escapedId}";
-      var cnId = sbId;
-
+      // do NOT strip the suffix; the predicate fetch returns 0 matches if you do.
       var keys = $.NSArray.arrayWithObject($.CNContactIdentifierKey);
-      var predicate = $.CNContact.predicateForContactsWithIdentifiers($.NSArray.arrayWithObject($(cnId)));
+      var predicate = $.CNContact.predicateForContactsWithIdentifiers($.NSArray.arrayWithObject($("${escapedId}")));
       var contacts = store.unifiedContactsMatchingPredicateKeysToFetchError(predicate, keys, error);
-
-      if (!contacts || contacts.count === 0) {
-        return JSON.stringify({ success: false, error: "Contact not found with ID: " + sbId });
-      }
+      if (!contacts || contacts.count === 0) return JSON.stringify({ status: "notFound" });
 
       var mc = contacts.objectAtIndex(0).mutableCopy;
       var saveReq = $.CNSaveRequest.alloc.init;
       saveReq.deleteContact(mc);
-      var saved = store.executeSaveRequestError(saveReq, error);
-
-      if (!saved) {
-        var e = error[0];
-        var msg = e ? ObjC.unwrap(e.localizedDescription) : "unknown error";
-        return JSON.stringify({ success: false, error: msg });
+      if (!store.executeSaveRequestError(saveReq, error)) {
+        // Do not read the NSError out-parameter — see CN_SAVE_REFUSED note.
+        return JSON.stringify({ status: "${CN_SAVE_REFUSED}" });
       }
-
-      return JSON.stringify({ success: true });
+      return JSON.stringify({ status: "deleted" });
     `);
 
-    const result = await executeJXA<{ success: boolean; error?: string }>(script);
-    return result ?? { success: false, error: "Failed to delete contact: empty response" };
+    const result = await executeJXA<{ status: string }>(script);
+    if (result?.status === "deleted") return { success: true };
+    if (result?.status === "notFound") return { success: false, error: `Contact not found with ID: ${id}` };
+    return { success: false, error: "Failed to delete contact: the Contacts framework refused the delete request." };
   } catch (error) {
     return {
       success: false,

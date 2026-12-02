@@ -325,7 +325,7 @@ function initServer() {
                   return {
                     content: [{
                       type: "text",
-                      text: `Created contact ${formatContactRecord(result.contact)}`
+                      text: `Created contact ${formatContactRecord(result.contact)}${result.warnings?.length ? `\nWarnings:\n- ${result.warnings.join("\n- ")}` : ""}`
                     }],
                     isError: false
                   };
@@ -363,7 +363,7 @@ function initServer() {
                   return {
                     content: [{
                       type: "text",
-                      text: `Updated contact ${formatContactRecord(result.contact)}`
+                      text: `Updated contact ${formatContactRecord(result.contact)}${result.warnings?.length ? `\nWarnings:\n- ${result.warnings.join("\n- ")}` : ""}`
                     }],
                     isError: false
                   };
